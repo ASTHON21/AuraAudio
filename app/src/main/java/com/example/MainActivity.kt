@@ -52,7 +52,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,9 +69,13 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.AudioTrackEntity
 import com.example.ui.AuraPlayerViewModel
 import com.example.ui.AuraScreen
+import com.example.ui.PlaybackScope
 import com.example.ui.components.AuraAmbientBackdrop
 import com.example.ui.components.AuraMetadataBadge
+import com.example.ui.components.CreateOrRenameFolderDialog
 import com.example.ui.components.EditMetadataModalSheet
+import com.example.ui.components.FolderOptionsModalSheet
+import com.example.ui.components.ManageFolderTrackModalSheet
 import com.example.ui.components.SignalTelemetryModalSheet
 import com.example.ui.components.SynthesizeReferenceToneModalSheet
 import com.example.ui.components.TrackContextModalSheet
@@ -98,10 +104,12 @@ fun AuraMinimalistAudioApp(
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val allTracks by viewModel.allTracks.collectAsStateWithLifecycle()
-  val filteredTracks by viewModel.filteredTracks.collectAsStateWithLifecycle()
+  val allFolders by viewModel.allFolders.collectAsStateWithLifecycle()
+  val displayedTracks by viewModel.filteredDisplayedTracks.collectAsStateWithLifecycle()
   val currentTrack by viewModel.currentTrack.collectAsStateWithLifecycle()
 
   val snackbarHostState = remember { SnackbarHostState() }
+  var folderToRename by remember { mutableStateOf<com.example.data.FolderEntity?>(null) }
 
   val audioPickerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -153,8 +161,8 @@ fun AuraMinimalistAudioApp(
           modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 10.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp, vertical = 6.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
           AnimatedVisibility(
             visible = uiState.currentScreen != AuraScreen.SANCTUARY && currentTrack != null,
@@ -164,6 +172,7 @@ fun AuraMinimalistAudioApp(
             currentTrack?.let { active ->
               AuraGlassMiniPlayer(
                 track = active,
+                playbackScope = uiState.playbackScope,
                 isPlaying = uiState.isPlaying,
                 onOpenSanctuary = { viewModel.navigateTo(AuraScreen.SANCTUARY) },
                 onTogglePlayPause = { viewModel.togglePlayPause() }
@@ -200,9 +209,8 @@ fun AuraMinimalistAudioApp(
                 },
                 onOpenSynthesizeSheet = { viewModel.setShowSynthesizeSheet(true) },
                 onOpenTelemetrySheet = { viewModel.setShowSignalTelemetrySheet(true) },
-                onDismissFeatureGuide = { viewModel.dismissFeatureGuide() },
-                onToggleFavorite = { viewModel.toggleFavorite(it) },
                 onOpenTrackMenu = { viewModel.openTrackMenu(it) },
+                onOpenManageFolders = { viewModel.openManageFolderTrack(it) },
                 onSeekToFraction = { viewModel.seekToFraction(it) },
                 onToggleShuffle = { viewModel.toggleShuffle() },
                 onSkipPrevious = { viewModel.skipPrevious() },
@@ -215,13 +223,16 @@ fun AuraMinimalistAudioApp(
             AuraScreen.INDEX -> {
               TrackIndexScreen(
                 uiState = uiState,
-                tracks = filteredTracks,
+                tracks = displayedTracks,
+                totalTrackCount = allTracks.size,
+                folders = allFolders,
                 currentTrackId = currentTrack?.id,
                 onSearchQueryChange = { viewModel.updateSearchQuery(it) },
-                onSelectFilter = { viewModel.selectFilter(it) },
-                onDismissFeatureGuide = { viewModel.dismissFeatureGuide() },
-                onSelectTrack = { track ->
-                  viewModel.playTrack(track)
+                onSelectFolderTab = { viewModel.selectFolderTab(it) },
+                onCreateFolderClick = { viewModel.setShowCreateFolderDialog(true) },
+                onFolderActionClick = { viewModel.openFolderAction(it) },
+                onSelectTrack = { track, scope ->
+                  viewModel.playTrack(track, scope)
                   viewModel.navigateTo(AuraScreen.SANCTUARY)
                 },
                 onOpenTrackMenu = { viewModel.openTrackMenu(it) },
@@ -240,7 +251,7 @@ fun AuraMinimalistAudioApp(
                 onPlaybackSpeedChange = { viewModel.setPlaybackSpeed(it) },
                 onOutputGainChange = { viewModel.setOutputGain(it) },
                 onSelectTrack = { track ->
-                  viewModel.playTrack(track)
+                  viewModel.playTrack(track, PlaybackScope.All)
                 },
                 onOpenTrackMenu = { viewModel.openTrackMenu(it) },
                 onOpenSynthesizeSheet = { viewModel.setShowSynthesizeSheet(true) }
@@ -249,6 +260,55 @@ fun AuraMinimalistAudioApp(
           }
         }
       }
+    }
+
+    // Modal dialogs and sheets
+    if (uiState.showCreateFolderDialog) {
+      CreateOrRenameFolderDialog(
+        title = "Create New Folder",
+        confirmButtonText = "Create",
+        onDismiss = { viewModel.setShowCreateFolderDialog(false) },
+        onConfirm = { folderName ->
+          viewModel.createFolder(folderName)
+        }
+      )
+    }
+
+    folderToRename?.let { folder ->
+      CreateOrRenameFolderDialog(
+        title = "Rename Folder",
+        initialName = folder.name,
+        confirmButtonText = "Save",
+        onDismiss = { folderToRename = null },
+        onConfirm = { newName ->
+          viewModel.renameFolder(folder.id, newName)
+          folderToRename = null
+        }
+      )
+    }
+
+    uiState.selectedFolderForAction?.let { folder ->
+      FolderOptionsModalSheet(
+        folder = folder,
+        onRename = { folderToRename = folder },
+        onDelete = { viewModel.deleteFolder(folder) },
+        onDismiss = { viewModel.openFolderAction(null) }
+      )
+    }
+
+    uiState.showManageFolderTrackSheet?.let { track ->
+      ManageFolderTrackModalSheet(
+        track = track,
+        folders = allFolders,
+        containedFolderIds = uiState.folderIdsForManagingTrack,
+        onToggleTrackInFolder = { folder ->
+          viewModel.toggleTrackInFolder(track, folder)
+        },
+        onCreateNewFolder = {
+          viewModel.setShowCreateFolderDialog(true)
+        },
+        onDismiss = { viewModel.openManageFolderTrack(null) }
+      )
     }
 
     if (uiState.showSynthesizeSheet) {
@@ -278,7 +338,9 @@ fun AuraMinimalistAudioApp(
           viewModel.playTrack(menuTrack)
           viewModel.navigateTo(AuraScreen.SANCTUARY)
         },
-        onToggleFavorite = { viewModel.toggleFavorite(menuTrack) },
+        onManageFolders = {
+          viewModel.openManageFolderTrack(menuTrack)
+        },
         onInspectSignal = { viewModel.setShowSignalTelemetrySheet(true) },
         onEditMetadata = { viewModel.openTrackEdit(menuTrack) },
         onDeleteTrack = { viewModel.deleteTrack(menuTrack) }
@@ -300,6 +362,7 @@ fun AuraMinimalistAudioApp(
 @Composable
 private fun AuraGlassMiniPlayer(
   track: AudioTrackEntity,
+  playbackScope: PlaybackScope,
   isPlaying: Boolean,
   onOpenSanctuary: () -> Unit,
   onTogglePlayPause: () -> Unit,
@@ -318,7 +381,10 @@ private fun AuraGlassMiniPlayer(
     horizontalArrangement = Arrangement.spacedBy(12.dp)
   ) {
     AuraMetadataBadge(
-      text = track.qualityBadge,
+      text = when (playbackScope) {
+        is PlaybackScope.All -> track.qualityBadge
+        is PlaybackScope.Folder -> playbackScope.folderName
+      },
       isHighlight = track.isLossless
     )
     Column(
@@ -343,7 +409,7 @@ private fun AuraGlassMiniPlayer(
     IconButton(
       onClick = onTogglePlayPause,
       modifier = Modifier
-        .size(48.dp)
+        .size(44.dp)
         .clip(CircleShape)
         .background(AuraColors.AuroraSilver)
         .testTag("mini_player_play_pause")
@@ -352,7 +418,7 @@ private fun AuraGlassMiniPlayer(
         imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
         contentDescription = stringResource(R.string.play_pause),
         tint = AuraColors.BaseVoid,
-        modifier = Modifier.size(22.dp)
+        modifier = Modifier.size(20.dp)
       )
     }
   }

@@ -1,0 +1,6 @@
+{
+  "summary":  "Implementation plan for optimizing Sanctuary layout to prevent vertical scrolling on tablets and phones, and adding custom folders to replace Favorites/Lossless filters in Index with independent loop playback.",
+  "updatedAt":  "2026-11-10T01:16:28.965553246Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

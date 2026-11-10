@@ -22,9 +22,37 @@ class AudioRepository(
   private val dao: AudioTrackDao,
 ) {
   val allTracks: Flow<List<AudioTrackEntity>> = dao.getAllTracks()
+  val allFolders: Flow<List<FolderEntity>> = dao.getAllFolders()
 
-  suspend fun toggleFavorite(track: AudioTrackEntity) {
-    dao.setFavorite(track.id, !track.isFavorite)
+  fun getTracksForFolder(folderId: Long): Flow<List<AudioTrackEntity>> {
+    return dao.getTracksForFolder(folderId)
+  }
+
+  suspend fun getFolderIdsForTrackSync(trackId: Long): List<Long> {
+    return dao.getFolderIdsForTrackSync(trackId)
+  }
+
+  suspend fun createFolder(name: String): Long = withContext(Dispatchers.IO) {
+    val cleanName = name.trim().ifEmpty { "New Folder" }
+    dao.insertFolder(FolderEntity(name = cleanName))
+  }
+
+  suspend fun renameFolder(folderId: Long, newName: String) = withContext(Dispatchers.IO) {
+    val cleanName = newName.trim().ifEmpty { "Folder" }
+    dao.updateFolder(FolderEntity(id = folderId, name = cleanName))
+  }
+
+  suspend fun deleteFolder(folderId: Long) = withContext(Dispatchers.IO) {
+    dao.clearFolderCrossRefs(folderId)
+    dao.deleteFolderById(folderId)
+  }
+
+  suspend fun toggleTrackInFolder(trackId: Long, folderId: Long, isContained: Boolean) = withContext(Dispatchers.IO) {
+    if (isContained) {
+      dao.removeTrackFromFolder(trackId, folderId)
+    } else {
+      dao.insertTrackFolderCrossRef(TrackFolderCrossRef(trackId = trackId, folderId = folderId))
+    }
   }
 
   suspend fun updateTrackMetadata(
@@ -44,6 +72,7 @@ class AudioRepository(
 
   suspend fun deleteTrack(track: AudioTrackEntity) {
     withContext(Dispatchers.IO) {
+      dao.clearTrackCrossRefs(track.id)
       track.coverUriString?.let { coverPath ->
         if (coverPath.startsWith("file://")) {
           runCatching { File(Uri.parse(coverPath).path ?: "").delete() }
@@ -200,10 +229,6 @@ class AudioRepository(
     }.getOrNull()
   }
 
-  /**
-   * Synthesizes a real uncompressed 16-bit 44.1kHz stereo PCM WAV audio file from user-entered
-   * acoustic parameters so users can test real hardware playback and scrubbing locally.
-   */
   suspend fun synthesizeCustomReferenceWav(
     title: String,
     artist: String,

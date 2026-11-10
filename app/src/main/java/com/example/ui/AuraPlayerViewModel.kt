@@ -13,6 +13,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AudioRepository
 import com.example.data.AudioTrackEntity
 import com.example.data.AuraDatabase
+import com.example.data.FolderEntity
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +22,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -37,10 +41,13 @@ enum class RepeatMode {
   ONE,
 }
 
-enum class TrackFilter(val label: String) {
-  ALL("ALL TRACKS"),
-  FAVORITES("FAVORITES"),
-  LOSSLESS("LOSSLESS"),
+sealed class PlaybackScope {
+  object All : PlaybackScope() {
+    override fun toString(): String = "ALL TRACKS"
+  }
+  data class Folder(val folderId: Long, val folderName: String) : PlaybackScope() {
+    override fun toString(): String = "FOLDER: $folderName"
+  }
 }
 
 data class HardwareAudioTelemetry(
@@ -62,16 +69,22 @@ data class PlayerUiState(
   val playbackSpeed: Float = 1.0f,
   val outputGain: Float = 1.0f,
   val searchQuery: String = "",
-  val activeFilter: TrackFilter = TrackFilter.ALL,
-  val showFeatureGuideCard: Boolean = true,
+  val selectedFolderId: Long? = null, // null means "ALL"
+  val playbackScope: PlaybackScope = PlaybackScope.All,
+  val showFeatureGuideCard: Boolean = false,
   val showSynthesizeSheet: Boolean = false,
   val showSignalTelemetrySheet: Boolean = false,
+  val showCreateFolderDialog: Boolean = false,
+  val showManageFolderTrackSheet: AudioTrackEntity? = null,
+  val folderIdsForManagingTrack: List<Long> = emptyList(),
   val selectedTrackForMenu: AudioTrackEntity? = null,
   val selectedTrackForEdit: AudioTrackEntity? = null,
+  val selectedFolderForAction: FolderEntity? = null,
   val statusMessage: String? = null,
   val hardwareTelemetry: HardwareAudioTelemetry = HardwareAudioTelemetry(),
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AuraPlayerViewModel(application: Application) : AndroidViewModel(application) {
   private val repository: AudioRepository
   private var mediaPlayer: MediaPlayer? = null
@@ -81,8 +94,16 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
   val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
   val allTracks: StateFlow<List<AudioTrackEntity>>
+  val allFolders: StateFlow<List<FolderEntity>>
 
-  val filteredTracks: StateFlow<List<AudioTrackEntity>>
+  // Tracks currently listed in the Index view based on selected tab (All or Folder)
+  val displayedTracks: StateFlow<List<AudioTrackEntity>>
+
+  // Filtered tracks matching the search query
+  val filteredDisplayedTracks: StateFlow<List<AudioTrackEntity>>
+
+  // Active playback queue (either All tracks or tracks belonging to active playbackScope)
+  val activePlaybackQueue: StateFlow<List<AudioTrackEntity>>
 
   val currentTrack: StateFlow<AudioTrackEntity?>
 
@@ -96,30 +117,58 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
       initialValue = emptyList()
     )
 
-    filteredTracks = combine(allTracks, _uiState) { tracks, state ->
-      val query = state.searchQuery.trim().lowercase()
-      tracks.filter { track ->
-        val matchesFilter = when (state.activeFilter) {
-          TrackFilter.ALL -> true
-          TrackFilter.FAVORITES -> track.isFavorite
-          TrackFilter.LOSSLESS -> track.isLossless
-        }
-        val matchesQuery = if (query.isEmpty()) {
-          true
+    allFolders = repository.allFolders.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5000),
+      initialValue = emptyList()
+    )
+
+    displayedTracks = _uiState
+      .flatMapLatest { state ->
+        val folderId = state.selectedFolderId
+        if (folderId == null) {
+          repository.allTracks
         } else {
+          repository.getTracksForFolder(folderId)
+        }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+      )
+
+    filteredDisplayedTracks = combine(displayedTracks, _uiState) { tracks, state ->
+      val query = state.searchQuery.trim().lowercase()
+      if (query.isEmpty()) {
+        tracks
+      } else {
+        tracks.filter { track ->
           track.title.lowercase().contains(query) ||
             track.artist.lowercase().contains(query) ||
             track.album.lowercase().contains(query) ||
             track.qualityBadge.lowercase().contains(query) ||
             track.technicalSpecLabel.lowercase().contains(query)
         }
-        matchesFilter && matchesQuery
       }
     }.stateIn(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(5000),
       initialValue = emptyList()
     )
+
+    activePlaybackQueue = _uiState
+      .flatMapLatest { state ->
+        when (val scope = state.playbackScope) {
+          is PlaybackScope.All -> repository.allTracks
+          is PlaybackScope.Folder -> repository.getTracksForFolder(scope.folderId)
+        }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+      )
 
     currentTrack = combine(allTracks, _uiState) { tracks, state ->
       tracks.find { it.id == state.currentTrackId } ?: tracks.firstOrNull()
@@ -184,8 +233,8 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
     _uiState.update { it.copy(searchQuery = query) }
   }
 
-  fun selectFilter(filter: TrackFilter) {
-    _uiState.update { it.copy(activeFilter = filter) }
+  fun selectFolderTab(folderId: Long?) {
+    _uiState.update { it.copy(selectedFolderId = folderId) }
   }
 
   fun setShowSynthesizeSheet(show: Boolean) {
@@ -195,6 +244,10 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
   fun setShowSignalTelemetrySheet(show: Boolean) {
     if (show) refreshHardwareTelemetry()
     _uiState.update { it.copy(showSignalTelemetrySheet = show) }
+  }
+
+  fun setShowCreateFolderDialog(show: Boolean) {
+    _uiState.update { it.copy(showCreateFolderDialog = show) }
   }
 
   fun openTrackMenu(track: AudioTrackEntity?) {
@@ -210,8 +263,94 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
   }
 
+  fun openManageFolderTrack(track: AudioTrackEntity?) {
+    if (track == null) {
+      _uiState.update {
+        it.copy(
+          showManageFolderTrackSheet = null,
+          folderIdsForManagingTrack = emptyList()
+        )
+      }
+      return
+    }
+    viewModelScope.launch {
+      val ids = repository.getFolderIdsForTrackSync(track.id)
+      _uiState.update {
+        it.copy(
+          selectedTrackForMenu = null,
+          showManageFolderTrackSheet = track,
+          folderIdsForManagingTrack = ids
+        )
+      }
+    }
+  }
+
+  fun openFolderAction(folder: FolderEntity?) {
+    _uiState.update { it.copy(selectedFolderForAction = folder) }
+  }
+
   fun clearStatusMessage() {
     _uiState.update { it.copy(statusMessage = null) }
+  }
+
+  fun createFolder(name: String) {
+    if (name.isBlank()) return
+    viewModelScope.launch {
+      val newId = repository.createFolder(name)
+      _uiState.update {
+        it.copy(
+          showCreateFolderDialog = false,
+          selectedFolderId = newId,
+          statusMessage = "Created folder: ${name.trim()}"
+        )
+      }
+    }
+  }
+
+  fun renameFolder(folderId: Long, newName: String) {
+    if (newName.isBlank()) return
+    viewModelScope.launch {
+      repository.renameFolder(folderId, newName)
+      _uiState.update {
+        it.copy(
+          selectedFolderForAction = null,
+          statusMessage = "Renamed folder to: ${newName.trim()}"
+        )
+      }
+    }
+  }
+
+  fun deleteFolder(folder: FolderEntity) {
+    viewModelScope.launch {
+      repository.deleteFolder(folder.id)
+      _uiState.update { state ->
+        val newFolderId = if (state.selectedFolderId == folder.id) null else state.selectedFolderId
+        val newScope = if (state.playbackScope is PlaybackScope.Folder && state.playbackScope.folderId == folder.id) {
+          PlaybackScope.All
+        } else {
+          state.playbackScope
+        }
+        state.copy(
+          selectedFolderForAction = null,
+          selectedFolderId = newFolderId,
+          playbackScope = newScope,
+          statusMessage = "Removed folder: ${folder.name}"
+        )
+      }
+    }
+  }
+
+  fun toggleTrackInFolder(track: AudioTrackEntity, folder: FolderEntity) {
+    viewModelScope.launch {
+      val currentContained = _uiState.value.folderIdsForManagingTrack.contains(folder.id)
+      repository.toggleTrackInFolder(track.id, folder.id, currentContained)
+      val updatedIds = if (currentContained) {
+        _uiState.value.folderIdsForManagingTrack - folder.id
+      } else {
+        _uiState.value.folderIdsForManagingTrack + folder.id
+      }
+      _uiState.update { it.copy(folderIdsForManagingTrack = updatedIds) }
+    }
   }
 
   fun importAudioUris(uris: List<Uri>) {
@@ -224,6 +363,11 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
         if (imported != null) {
           count++
           if (firstImported == null) firstImported = imported
+          // If a folder tab is currently selected, also associate new track to this folder
+          val currentFolderId = _uiState.value.selectedFolderId
+          if (currentFolderId != null) {
+            repository.toggleTrackInFolder(imported.id, currentFolderId, false)
+          }
         }
       }
       if (firstImported != null) {
@@ -233,7 +377,10 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
           )
         }
         if (_uiState.value.currentTrackId == null) {
-          playTrack(firstImported)
+          playTrack(firstImported, scope = if (_uiState.value.selectedFolderId != null) {
+            val f = allFolders.value.find { it.id == _uiState.value.selectedFolderId }
+            if (f != null) PlaybackScope.Folder(f.id, f.name) else PlaybackScope.All
+          } else PlaybackScope.All)
         }
       } else {
         _uiState.update {
@@ -256,19 +403,21 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
         baseFrequencyHz = frequencyHz,
         durationSeconds = durationSec,
       )
+      // Associate with current folder if selected
+      val currentFolderId = _uiState.value.selectedFolderId
+      if (currentFolderId != null) {
+        repository.toggleTrackInFolder(created.id, currentFolderId, false)
+      }
       _uiState.update {
         it.copy(
           showSynthesizeSheet = false,
           statusMessage = "Synthesized 16-bit/44.1kHz WAV: ${created.title}"
         )
       }
-      playTrack(created)
-    }
-  }
-
-  fun toggleFavorite(track: AudioTrackEntity) {
-    viewModelScope.launch {
-      repository.toggleFavorite(track)
+      playTrack(created, scope = if (currentFolderId != null) {
+        val f = allFolders.value.find { it.id == currentFolderId }
+        if (f != null) PlaybackScope.Folder(f.id, f.name) else PlaybackScope.All
+      } else PlaybackScope.All)
     }
   }
 
@@ -306,11 +455,16 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
   }
 
-  fun playTrack(track: AudioTrackEntity) {
+  /**
+   * Starts playback with an explicit playback queue scope (either ALL or specific FOLDER)
+   */
+  fun playTrack(track: AudioTrackEntity, scope: PlaybackScope? = null) {
     stopAndReleasePlayer()
+    val resolvedScope = scope ?: _uiState.value.playbackScope
     _uiState.update {
       it.copy(
         currentTrackId = track.id,
+        playbackScope = resolvedScope,
         isBuffering = true,
         currentPositionMs = 0L,
         durationMs = track.durationMs,
@@ -410,37 +564,37 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   fun skipNext() {
-    val tracks = allTracks.value
-    if (tracks.isEmpty()) return
-    val current = currentTrack.value ?: tracks.first()
-    val nextTrack = if (_uiState.value.isShuffleEnabled && tracks.size > 1) {
-      tracks.filter { it.id != current.id }.random()
+    val queue = activePlaybackQueue.value.ifEmpty { allTracks.value }
+    if (queue.isEmpty()) return
+    val current = currentTrack.value ?: queue.first()
+    val nextTrack = if (_uiState.value.isShuffleEnabled && queue.size > 1) {
+      queue.filter { it.id != current.id }.random()
     } else {
-      val idx = tracks.indexOfFirst { it.id == current.id }
-      if (idx in 0 until tracks.lastIndex) {
-        tracks[idx + 1]
+      val idx = queue.indexOfFirst { it.id == current.id }
+      if (idx in 0 until queue.lastIndex) {
+        queue[idx + 1]
       } else {
-        tracks.first()
+        queue.first()
       }
     }
-    playTrack(nextTrack)
+    playTrack(nextTrack, _uiState.value.playbackScope)
   }
 
   fun skipPrevious() {
-    val tracks = allTracks.value
-    if (tracks.isEmpty()) return
+    val queue = activePlaybackQueue.value.ifEmpty { allTracks.value }
+    if (queue.isEmpty()) return
     if (_uiState.value.currentPositionMs > 3500L) {
       seekToFraction(0f)
       return
     }
-    val current = currentTrack.value ?: tracks.first()
-    val idx = tracks.indexOfFirst { it.id == current.id }
+    val current = currentTrack.value ?: queue.first()
+    val idx = queue.indexOfFirst { it.id == current.id }
     val prevTrack = if (idx > 0) {
-      tracks[idx - 1]
+      queue[idx - 1]
     } else {
-      tracks.last()
+      queue.last()
     }
-    playTrack(prevTrack)
+    playTrack(prevTrack, _uiState.value.playbackScope)
   }
 
   fun toggleShuffle() {
@@ -485,22 +639,22 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
   private fun handleTrackCompletion() {
     progressJob?.cancel()
-    val tracks = allTracks.value
+    val queue = activePlaybackQueue.value.ifEmpty { allTracks.value }
     val state = _uiState.value
     val active = currentTrack.value
 
     when (state.repeatMode) {
       RepeatMode.ONE -> {
-        if (active != null) playTrack(active)
+        if (active != null) playTrack(active, state.playbackScope)
       }
       RepeatMode.ALL -> {
         skipNext()
       }
       RepeatMode.OFF -> {
-        if (tracks.size > 1 && active != null) {
-          val idx = tracks.indexOfFirst { it.id == active.id }
-          if (idx in 0 until tracks.lastIndex) {
-            playTrack(tracks[idx + 1])
+        if (queue.size > 1 && active != null) {
+          val idx = queue.indexOfFirst { it.id == active.id }
+          if (idx in 0 until queue.lastIndex) {
+            playTrack(queue[idx + 1], state.playbackScope)
           } else {
             _uiState.update { it.copy(isPlaying = false, currentPositionMs = 0L) }
           }

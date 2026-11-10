@@ -14,17 +14,23 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,6 +38,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -47,10 +54,331 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.AudioTrackEntity
+import com.example.data.FolderEntity
 import com.example.ui.HardwareAudioTelemetry
 import com.example.ui.theme.AuraColors
 import com.example.ui.theme.AuraTypeTokens
 import java.util.Locale
+
+@Composable
+fun CreateOrRenameFolderDialog(
+  title: String,
+  initialName: String = "",
+  confirmButtonText: String = "Create",
+  onDismiss: () -> Unit,
+  onConfirm: (String) -> Unit,
+) {
+  var folderName by remember { mutableStateOf(initialName) }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = AuraColors.SurfaceContainerHigh,
+    shape = RoundedCornerShape(24.dp),
+    title = {
+      Text(
+        text = title,
+        style = AuraTypeTokens.HeadlineSm,
+        color = AuraColors.AuroraSilver
+      )
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+          text = "Custom folders group your tracks without duplicating files. All tracks remain accessible in ALL.",
+          style = AuraTypeTokens.BodySm,
+          color = AuraColors.OnSurfaceVariant
+        )
+        OutlinedTextField(
+          value = folderName,
+          onValueChange = { folderName = it },
+          label = { Text("Folder Name", style = AuraTypeTokens.BodySm) },
+          singleLine = true,
+          textStyle = AuraTypeTokens.BodyMd.copy(color = AuraColors.AuroraSilver),
+          shape = RoundedCornerShape(14.dp),
+          colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = AuraColors.PillInputFill,
+            unfocusedContainerColor = AuraColors.PillInputFill,
+            focusedBorderColor = AuraColors.DawnAzure,
+            unfocusedBorderColor = AuraColors.HairlineBorder,
+            focusedLabelColor = AuraColors.DawnAzure,
+            unfocusedLabelColor = AuraColors.OnSurfaceVariant,
+            cursorColor = AuraColors.DawnAzure,
+          ),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("folder_name_input_field")
+        )
+      }
+    },
+    confirmButton = {
+      TextButton(
+        onClick = {
+          if (folderName.isNotBlank()) {
+            onConfirm(folderName.trim())
+          }
+        },
+        modifier = Modifier.testTag("confirm_folder_button")
+      ) {
+        Text(
+          text = confirmButtonText,
+          style = AuraTypeTokens.LabelMd,
+          color = AuraColors.DawnAzure
+        )
+      }
+    },
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.testTag("dismiss_folder_button")
+      ) {
+        Text(
+          text = "Cancel",
+          style = AuraTypeTokens.LabelMd,
+          color = AuraColors.OnSurfaceVariant
+        )
+      }
+    }
+  )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ManageFolderTrackModalSheet(
+  track: AudioTrackEntity,
+  folders: List<FolderEntity>,
+  containedFolderIds: List<Long>,
+  onToggleTrackInFolder: (FolderEntity) -> Unit,
+  onCreateNewFolder: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  ModalBottomSheet(
+    onDismissRequest = onDismiss,
+    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    containerColor = AuraColors.ModalSheetSurface,
+    scrimColor = Color.Black.copy(alpha = 0.68f),
+    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+    dragHandle = { ModalSheetRimHandle() }
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .navigationBarsPadding()
+        .padding(horizontal = 24.dp, vertical = 12.dp)
+        .testTag("manage_folder_track_sheet"),
+      verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "ADD TO FOLDER",
+            style = AuraTypeTokens.LabelSm,
+            color = AuraColors.DawnAzure
+          )
+          Text(
+            text = track.title,
+            style = AuraTypeTokens.HeadlineSm,
+            color = AuraColors.AuroraSilver,
+            maxLines = 1
+          )
+        }
+        IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+          Icon(
+            imageVector = Icons.Filled.Close,
+            contentDescription = "Close",
+            tint = AuraColors.OnSurfaceVariant
+          )
+        }
+      }
+
+      Text(
+        text = "Select folders to categorize this track. Audio files are never duplicated and remain in ALL.",
+        style = AuraTypeTokens.BodySm,
+        color = AuraColors.OnSurfaceVariant
+      )
+
+      if (folders.isEmpty()) {
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(AuraColors.GlassLevel1Surface)
+            .border(1.dp, AuraColors.HairlineBorder, RoundedCornerShape(16.dp))
+            .padding(20.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          Text(
+            text = "No custom folders yet. Create your first folder below.",
+            style = AuraTypeTokens.BodySm,
+            color = AuraColors.OnSurfaceVariant
+          )
+        }
+      } else {
+        LazyColumn(
+          modifier = Modifier.fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          items(folders, key = { it.id }) { folder ->
+            val isChecked = containedFolderIds.contains(folder.id)
+            FolderSelectionRow(
+              folderName = folder.name,
+              isChecked = isChecked,
+              onClick = { onToggleTrackInFolder(folder) }
+            )
+          }
+        }
+      }
+
+      SheetActionRow(
+        icon = Icons.Filled.CreateNewFolder,
+        label = "Create New Folder",
+        tint = AuraColors.DawnAzure,
+        onClick = onCreateNewFolder,
+        testTag = "create_new_folder_action_row"
+      )
+
+      Spacer(modifier = Modifier.height(12.dp))
+    }
+  }
+}
+
+@Composable
+private fun FolderSelectionRow(
+  folderName: String,
+  isChecked: Boolean,
+  onClick: () -> Unit,
+) {
+  val shape = RoundedCornerShape(14.dp)
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(shape)
+      .background(if (isChecked) AuraColors.DawnAzure.copy(alpha = 0.12f) else AuraColors.GlassLevel1Surface)
+      .border(
+        width = 1.dp,
+        color = if (isChecked) AuraColors.DawnAzure.copy(alpha = 0.40f) else AuraColors.HairlineBorder,
+        shape = shape
+      )
+      .clickable(onClick = onClick)
+      .padding(horizontal = 16.dp, vertical = 14.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween
+  ) {
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+      Icon(
+        imageVector = Icons.Filled.Folder,
+        contentDescription = null,
+        tint = if (isChecked) AuraColors.DawnAzure else AuraColors.AuroraSilver.copy(alpha = 0.6f),
+        modifier = Modifier.size(20.dp)
+      )
+      Text(
+        text = folderName,
+        style = AuraTypeTokens.BodyLg,
+        color = if (isChecked) AuraColors.AuroraSilver else AuraColors.OnSurface
+      )
+    }
+
+    if (isChecked) {
+      Box(
+        modifier = Modifier
+          .size(24.dp)
+          .clip(CircleShape)
+          .background(AuraColors.DawnAzure),
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          imageVector = Icons.Filled.Check,
+          contentDescription = "Selected",
+          tint = AuraColors.BaseVoid,
+          modifier = Modifier.size(16.dp)
+        )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FolderOptionsModalSheet(
+  folder: FolderEntity,
+  onRename: () -> Unit,
+  onDelete: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  ModalBottomSheet(
+    onDismissRequest = onDismiss,
+    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    containerColor = AuraColors.ModalSheetSurface,
+    scrimColor = Color.Black.copy(alpha = 0.68f),
+    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+    dragHandle = { ModalSheetRimHandle() }
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .navigationBarsPadding()
+        .padding(horizontal = 24.dp, vertical = 12.dp)
+        .testTag("folder_options_sheet"),
+      verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Column {
+          Text(
+            text = "FOLDER SETTINGS",
+            style = AuraTypeTokens.LabelSm,
+            color = AuraColors.DawnAzure
+          )
+          Text(
+            text = folder.name,
+            style = AuraTypeTokens.HeadlineSm,
+            color = AuraColors.AuroraSilver
+          )
+        }
+        IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+          Icon(
+            imageVector = Icons.Filled.Close,
+            contentDescription = "Close",
+            tint = AuraColors.OnSurfaceVariant
+          )
+        }
+      }
+
+      SheetActionRow(
+        icon = Icons.Filled.DriveFileRenameOutline,
+        label = "Rename Folder",
+        tint = AuraColors.AuroraSilver,
+        onClick = {
+          onDismiss()
+          onRename()
+        },
+        testTag = "rename_folder_action"
+      )
+
+      SheetActionRow(
+        icon = Icons.Filled.DeleteOutline,
+        label = "Delete Folder (Keeps Tracks in ALL)",
+        tint = AuraColors.Error,
+        onClick = {
+          onDismiss()
+          onDelete()
+        },
+        testTag = "delete_folder_action"
+      )
+
+      Spacer(modifier = Modifier.height(12.dp))
+    }
+  }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -339,7 +667,7 @@ fun TrackContextModalSheet(
   track: AudioTrackEntity,
   onDismiss: () -> Unit,
   onPlayNow: () -> Unit,
-  onToggleFavorite: () -> Unit,
+  onManageFolders: () -> Unit,
   onInspectSignal: () -> Unit,
   onEditMetadata: () -> Unit,
   onDeleteTrack: () -> Unit,
@@ -405,14 +733,14 @@ fun TrackContextModalSheet(
       )
 
       SheetActionRow(
-        icon = if (track.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-        label = if (track.isFavorite) "Remove from Favorites" else "Mark as Favorite",
-        tint = if (track.isFavorite) AuraColors.WarmApricot else AuraColors.AuroraSilver,
+        icon = Icons.Filled.Folder,
+        label = "Add to / Manage Folders",
+        tint = AuraColors.DawnAzure,
         onClick = {
-          onToggleFavorite()
           onDismiss()
+          onManageFolders()
         },
-        testTag = "sheet_action_favorite"
+        testTag = "sheet_action_manage_folders"
       )
 
       SheetActionRow(
