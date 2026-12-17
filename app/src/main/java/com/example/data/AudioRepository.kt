@@ -11,11 +11,25 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import kotlin.math.PI
 import kotlin.math.sin
+
+sealed class ImportTrackResult {
+  data class Imported(val track: AudioTrackEntity) : ImportTrackResult()
+  data class Duplicate(val existingTrack: AudioTrackEntity) : ImportTrackResult()
+  object Failed : ImportTrackResult()
+}
+
+data class AudioFingerprint(
+  val sha256Hex: String,
+  val sizeBytes: Long,
+)
 
 class AudioRepository(
   private val context: Context,
@@ -26,6 +40,14 @@ class AudioRepository(
 
   fun getTracksForFolder(folderId: Long): Flow<List<AudioTrackEntity>> {
     return dao.getTracksForFolder(folderId)
+  }
+
+  suspend fun getAllTracksSync(): List<AudioTrackEntity> = withContext(Dispatchers.IO) {
+    dao.getAllTracksSync()
+  }
+
+  suspend fun getTracksForFolderSync(folderId: Long): List<AudioTrackEntity> = withContext(Dispatchers.IO) {
+    dao.getTracksForFolderSync(folderId)
   }
 
   suspend fun getFolderIdsForTrackSync(trackId: Long): List<Long> {
@@ -85,7 +107,7 @@ class AudioRepository(
     }
   }
 
-  suspend fun importLocalAudioUri(uri: Uri): AudioTrackEntity? = withContext(Dispatchers.IO) {
+  suspend fun importLocalAudioUri(uri: Uri): ImportTrackResult = withContext(Dispatchers.IO) {
     runCatching {
       try {
         context.contentResolver.takePersistableUriPermission(
@@ -94,6 +116,21 @@ class AudioRepository(
         )
       } catch (_: SecurityException) {
         // Not all providers support persistable permissions; safe to ignore
+      }
+
+      val uriString = uri.toString()
+      // 1. Fast URI match check
+      dao.findTrackByUri(uriString)?.let { existingByUri ->
+        return@withContext ImportTrackResult.Duplicate(existingByUri)
+      }
+
+      // 2. Streamed SHA-256 audio fingerprint + byte size check
+      val fingerprint = computeUriFingerprint(uri)
+      if (fingerprint != null && fingerprint.sizeBytes > 0L) {
+        backfillMissingFingerprintsIfNeeded()
+        dao.findTrackByFingerprint(fingerprint.sha256Hex, fingerprint.sizeBytes)?.let { existingByHash ->
+          return@withContext ImportTrackResult.Duplicate(existingByHash)
+        }
       }
 
       val fallbackName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "Untitled Audio"
@@ -211,7 +248,7 @@ class AudioRepository(
         title = title,
         artist = artist,
         album = album,
-        uriString = uri.toString(),
+        uriString = uriString,
         coverUriString = coverUriString,
         durationMs = durationMs,
         mimeType = mimeType,
@@ -223,10 +260,12 @@ class AudioRepository(
         qualityBadge = qualityBadge,
         technicalSpecLabel = technicalSpecLabel,
         dominantColorHex = dominantColorHex,
+        fileHash = fingerprint?.sha256Hex.orEmpty(),
+        fileSizeBytes = fingerprint?.sizeBytes ?: 0L,
       )
       val id = dao.insertTrack(entity)
-      entity.copy(id = id)
-    }.getOrNull()
+      ImportTrackResult.Imported(entity.copy(id = id))
+    }.getOrElse { ImportTrackResult.Failed }
   }
 
   suspend fun synthesizeCustomReferenceWav(
@@ -300,6 +339,10 @@ class AudioRepository(
       }
     }
 
+    val fingerprint = runCatching {
+      FileInputStream(outFile).use { computeSha256AndSize(it) }
+    }.getOrNull()
+
     val uri = Uri.fromFile(outFile)
     val entity = AudioTrackEntity(
       title = title.trim(),
@@ -317,9 +360,36 @@ class AudioRepository(
       qualityBadge = "LOSSLESS",
       technicalSpecLabel = "44.1KHZ / 16-BIT WAV",
       dominantColorHex = if (baseFrequencyHz > 400.0) 0xFFFFA877L else 0xFF4F75FFL,
+      fileHash = fingerprint?.sha256Hex.orEmpty(),
+      fileSizeBytes = fingerprint?.sizeBytes ?: outFile.length(),
     )
     val id = dao.insertTrack(entity)
     entity.copy(id = id)
+  }
+
+  private suspend fun backfillMissingFingerprintsIfNeeded() {
+    val missing = dao.getTracksMissingHash()
+    if (missing.isEmpty()) return
+    for (track in missing) {
+      val uri = Uri.parse(track.uriString)
+      val fp = computeUriFingerprint(uri)
+      if (fp != null && fp.sizeBytes > 0L) {
+        dao.updateTrack(
+          track.copy(
+            fileHash = fp.sha256Hex,
+            fileSizeBytes = fp.sizeBytes
+          )
+        )
+      }
+    }
+  }
+
+  private fun computeUriFingerprint(uri: Uri): AudioFingerprint? {
+    return runCatching {
+      context.contentResolver.openInputStream(uri)?.use { input ->
+        computeSha256AndSize(input)
+      }
+    }.getOrNull()
   }
 
   private fun queryDisplayName(uri: Uri): String? {
@@ -345,5 +415,23 @@ class AudioRepository(
       return 0xFF4F75FFL
     }
     return (0xFF000000L) or (r.toLong() shl 16) or (g.toLong() shl 8) or b.toLong()
+  }
+
+  companion object {
+    fun computeSha256AndSize(inputStream: InputStream): AudioFingerprint {
+      val digest = MessageDigest.getInstance("SHA-256")
+      val buffer = ByteArray(8192)
+      var totalBytes = 0L
+      while (true) {
+        val read = inputStream.read(buffer)
+        if (read <= 0) break
+        digest.update(buffer, 0, read)
+        totalBytes += read
+      }
+      val hex = digest.digest().joinToString(separator = "") { byte ->
+        "%02x".format(byte)
+      }
+      return AudioFingerprint(sha256Hex = hex, sizeBytes = totalBytes)
+    }
   }
 }

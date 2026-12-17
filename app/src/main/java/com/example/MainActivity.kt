@@ -106,6 +106,7 @@ fun AuraMinimalistAudioApp(
   val allTracks by viewModel.allTracks.collectAsStateWithLifecycle()
   val allFolders by viewModel.allFolders.collectAsStateWithLifecycle()
   val displayedTracks by viewModel.filteredDisplayedTracks.collectAsStateWithLifecycle()
+  val activePlaybackQueue by viewModel.activePlaybackQueue.collectAsStateWithLifecycle()
   val currentTrack by viewModel.currentTrack.collectAsStateWithLifecycle()
 
   val snackbarHostState = remember { SnackbarHostState() }
@@ -247,11 +248,11 @@ fun AuraMinimalistAudioApp(
               SignalArchitectureScreen(
                 uiState = uiState,
                 currentTrack = currentTrack,
-                allTracks = allTracks,
+                allTracks = activePlaybackQueue,
                 onPlaybackSpeedChange = { viewModel.setPlaybackSpeed(it) },
                 onOutputGainChange = { viewModel.setOutputGain(it) },
                 onSelectTrack = { track ->
-                  viewModel.playTrack(track, PlaybackScope.All)
+                  viewModel.playTrack(track, uiState.playbackScope)
                 },
                 onOpenTrackMenu = { viewModel.openTrackMenu(it) },
                 onOpenSynthesizeSheet = { viewModel.setShowSynthesizeSheet(true) }

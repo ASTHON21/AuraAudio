@@ -4,7 +4,13 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "audio_tracks")
+@Entity(
+  tableName = "audio_tracks",
+  indices = [
+    Index(value = ["uriString"]),
+    Index(value = ["fileHash", "fileSizeBytes"])
+  ]
+)
 data class AudioTrackEntity(
   @PrimaryKey(autoGenerate = true) val id: Long = 0,
   val title: String,
@@ -23,6 +29,8 @@ data class AudioTrackEntity(
   val technicalSpecLabel: String,
   val dominantColorHex: Long = 0xFF4F75FF,
   val addedAt: Long = System.currentTimeMillis(),
+  val fileHash: String = "",
+  val fileSizeBytes: Long = 0L,
 )
 
 @Entity(tableName = "folders")

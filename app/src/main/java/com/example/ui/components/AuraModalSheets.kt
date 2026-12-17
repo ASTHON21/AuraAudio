@@ -593,7 +593,7 @@ fun SignalTelemetryModalSheet(
 
       TelemetryNodeCard(
         stageLabel = "STAGE 02 • DSP & TRANSPORT ENGINE",
-        title = "Android MediaPlayer Direct Pipeline",
+        title = "Jetpack Media3 ExoPlayer Pipeline",
         subtitle = String.format(
           Locale.US,
           "Clock Speed: %.2fx • Output Gain: %d%% • %d Channels",

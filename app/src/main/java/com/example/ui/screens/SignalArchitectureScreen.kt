@@ -235,14 +235,14 @@ fun SignalArchitectureScreen(
         verticalArrangement = Arrangement.spacedBy(8.dp)
       ) {
         Text(
-          text = "ACTIVE PLAYBACK QUEUE (${allTracks.size})",
+          text = "ACTIVE QUEUE • ${uiState.playbackScope} (${allTracks.size})",
           style = AuraTypeTokens.LabelSm,
           color = AuraColors.OnSurfaceVariant
         )
 
         if (allTracks.isEmpty()) {
           Text(
-            text = "Queue is currently empty. Import local audio files, connect a stream URL, or synthesize a custom WAV reference tone.",
+            text = "Queue is currently empty. Import local audio files or synthesize a custom WAV reference tone.",
             style = AuraTypeTokens.BodySm,
             color = AuraColors.OnSurfaceVariant
           )

@@ -2,18 +2,23 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Context
-import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.media.MediaPlayer
-import android.media.PlaybackParams
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.AudioRepository
 import com.example.data.AudioTrackEntity
 import com.example.data.AuraDatabase
 import com.example.data.FolderEntity
+import com.example.data.ImportTrackResult
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -22,8 +27,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -38,13 +44,28 @@ enum class AuraScreen {
 enum class RepeatMode {
   OFF,
   ALL,
-  ONE,
+  ONE;
+
+  fun toMedia3RepeatMode(): Int = when (this) {
+    OFF -> Player.REPEAT_MODE_OFF
+    ALL -> Player.REPEAT_MODE_ALL
+    ONE -> Player.REPEAT_MODE_ONE
+  }
+
+  companion object {
+    fun fromMedia3RepeatMode(mode: Int): RepeatMode = when (mode) {
+      Player.REPEAT_MODE_ONE -> ONE
+      Player.REPEAT_MODE_ALL -> ALL
+      else -> OFF
+    }
+  }
 }
 
 sealed class PlaybackScope {
   object All : PlaybackScope() {
     override fun toString(): String = "ALL TRACKS"
   }
+
   data class Folder(val folderId: Long, val folderName: String) : PlaybackScope() {
     override fun toString(): String = "FOLDER: $folderName"
   }
@@ -65,7 +86,7 @@ data class PlayerUiState(
   val durationMs: Long = 0L,
   val bufferedFraction: Float = 0f,
   val isShuffleEnabled: Boolean = false,
-  val repeatMode: RepeatMode = RepeatMode.OFF,
+  val repeatMode: RepeatMode = RepeatMode.ALL,
   val playbackSpeed: Float = 1.0f,
   val outputGain: Float = 1.0f,
   val searchQuery: String = "",
@@ -87,25 +108,105 @@ data class PlayerUiState(
 @OptIn(ExperimentalCoroutinesApi::class)
 class AuraPlayerViewModel(application: Application) : AndroidViewModel(application) {
   private val repository: AudioRepository
-  private var mediaPlayer: MediaPlayer? = null
+  private var exoPlayer: ExoPlayer? = null
   private var progressJob: Job? = null
+  private var playRequestJob: Job? = null
+  private var loadedScope: PlaybackScope? = null
+  private var loadedMediaIds: List<Long> = emptyList()
+  private var isUpdatingTimeline: Boolean = false
 
   private val _uiState = MutableStateFlow(PlayerUiState())
   val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
   val allTracks: StateFlow<List<AudioTrackEntity>>
   val allFolders: StateFlow<List<FolderEntity>>
-
-  // Tracks currently listed in the Index view based on selected tab (All or Folder)
   val displayedTracks: StateFlow<List<AudioTrackEntity>>
-
-  // Filtered tracks matching the search query
   val filteredDisplayedTracks: StateFlow<List<AudioTrackEntity>>
-
-  // Active playback queue (either All tracks or tracks belonging to active playbackScope)
   val activePlaybackQueue: StateFlow<List<AudioTrackEntity>>
-
   val currentTrack: StateFlow<AudioTrackEntity?>
+
+  private val playerListener = object : Player.Listener {
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+      val transitionId = mediaItem?.mediaId?.toLongOrNull() ?: return
+      val player = exoPlayer ?: return
+      val knownTrack = allTracks.value.find { it.id == transitionId }
+      val resolvedDuration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+        ?: knownTrack?.durationMs
+        ?: 0L
+
+      _uiState.update { state ->
+        state.copy(
+          currentTrackId = transitionId,
+          currentPositionMs = player.currentPosition.coerceAtLeast(0L),
+          durationMs = resolvedDuration,
+          bufferedFraction = 1f,
+        )
+      }
+    }
+
+    override fun onIsPlayingChanged(isPlaying: Boolean) {
+      _uiState.update { it.copy(isPlaying = isPlaying) }
+      if (isPlaying) {
+        startProgressTicker()
+      } else {
+        progressJob?.cancel()
+      }
+    }
+
+    override fun onPlaybackStateChanged(playbackState: Int) {
+      val player = exoPlayer ?: return
+      when (playbackState) {
+        Player.STATE_BUFFERING -> {
+          _uiState.update { it.copy(isBuffering = true) }
+        }
+
+        Player.STATE_READY -> {
+          val resolvedDuration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+          _uiState.update { state ->
+            state.copy(
+              isBuffering = false,
+              durationMs = resolvedDuration ?: state.durationMs,
+              bufferedFraction = 1f,
+            )
+          }
+        }
+
+        Player.STATE_ENDED -> {
+          progressJob?.cancel()
+          _uiState.update {
+            it.copy(
+              isPlaying = false,
+              isBuffering = false,
+              currentPositionMs = 0L,
+            )
+          }
+        }
+
+        Player.STATE_IDLE -> {
+          _uiState.update { it.copy(isBuffering = false) }
+        }
+      }
+    }
+
+    override fun onRepeatModeChanged(repeatMode: Int) {
+      _uiState.update { it.copy(repeatMode = RepeatMode.fromMedia3RepeatMode(repeatMode)) }
+    }
+
+    override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+      _uiState.update { it.copy(isShuffleEnabled = shuffleModeEnabled) }
+    }
+
+    override fun onPlayerError(error: PlaybackException) {
+      progressJob?.cancel()
+      _uiState.update {
+        it.copy(
+          isPlaying = false,
+          isBuffering = false,
+          statusMessage = "Signal interrupted: unable to play local audio source"
+        )
+      }
+    }
+  }
 
   init {
     val dao = AuraDatabase.getDatabase(application).audioTrackDao()
@@ -113,19 +214,20 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     allTracks = repository.allTracks.stateIn(
       scope = viewModelScope,
-      started = SharingStarted.WhileSubscribed(5000),
+      started = SharingStarted.Eagerly,
       initialValue = emptyList()
     )
 
     allFolders = repository.allFolders.stateIn(
       scope = viewModelScope,
-      started = SharingStarted.WhileSubscribed(5000),
+      started = SharingStarted.Eagerly,
       initialValue = emptyList()
     )
 
     displayedTracks = _uiState
-      .flatMapLatest { state ->
-        val folderId = state.selectedFolderId
+      .map { it.selectedFolderId }
+      .distinctUntilChanged()
+      .flatMapLatest { folderId ->
         if (folderId == null) {
           repository.allTracks
         } else {
@@ -138,8 +240,8 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
         initialValue = emptyList()
       )
 
-    filteredDisplayedTracks = combine(displayedTracks, _uiState) { tracks, state ->
-      val query = state.searchQuery.trim().lowercase()
+    filteredDisplayedTracks = combine(displayedTracks, _uiState.map { it.searchQuery }.distinctUntilChanged()) { tracks, searchQuery ->
+      val query = searchQuery.trim().lowercase()
       if (query.isEmpty()) {
         tracks
       } else {
@@ -158,27 +260,65 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
     )
 
     activePlaybackQueue = _uiState
-      .flatMapLatest { state ->
-        when (val scope = state.playbackScope) {
+      .map { it.playbackScope }
+      .distinctUntilChanged()
+      .flatMapLatest { scope ->
+        when (scope) {
           is PlaybackScope.All -> repository.allTracks
           is PlaybackScope.Folder -> repository.getTracksForFolder(scope.folderId)
         }
       }
       .stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = emptyList()
       )
 
-    currentTrack = combine(allTracks, _uiState) { tracks, state ->
-      tracks.find { it.id == state.currentTrackId } ?: tracks.firstOrNull()
+    currentTrack = combine(
+      allTracks,
+      _uiState.map { it.currentTrackId }.distinctUntilChanged()
+    ) { tracks, currentId ->
+      if (currentId != null) {
+        tracks.find { it.id == currentId } ?: tracks.firstOrNull()
+      } else {
+        tracks.firstOrNull()
+      }
     }.stateIn(
       scope = viewModelScope,
-      started = SharingStarted.WhileSubscribed(5000),
+      started = SharingStarted.Eagerly,
       initialValue = null
     )
 
+    // Keep active Media3 playlist timeline synchronized with Room updates without interrupting playback
+    viewModelScope.launch {
+      activePlaybackQueue.collect { queue ->
+        reconcileActiveTimeline(queue)
+      }
+    }
+
     refreshHardwareTelemetry()
+  }
+
+  private fun getOrCreatePlayer(): ExoPlayer {
+    exoPlayer?.let { return it }
+    val audioAttributes = AudioAttributes.Builder()
+      .setUsage(C.USAGE_MEDIA)
+      .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+      .build()
+
+    return ExoPlayer.Builder(getApplication())
+      .setAudioAttributes(audioAttributes, true)
+      .setHandleAudioBecomingNoisy(true)
+      .build()
+      .also { player ->
+        val state = _uiState.value
+        player.repeatMode = state.repeatMode.toMedia3RepeatMode()
+        player.shuffleModeEnabled = state.isShuffleEnabled
+        player.setPlaybackSpeed(state.playbackSpeed)
+        player.volume = state.outputGain
+        player.addListener(playerListener)
+        exoPlayer = player
+      }
   }
 
   fun refreshHardwareTelemetry() {
@@ -310,11 +450,18 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
   fun renameFolder(folderId: Long, newName: String) {
     if (newName.isBlank()) return
     viewModelScope.launch {
-      repository.renameFolder(folderId, newName)
-      _uiState.update {
-        it.copy(
+      val cleanName = newName.trim()
+      repository.renameFolder(folderId, cleanName)
+      _uiState.update { state ->
+        val updatedScope = if (state.playbackScope is PlaybackScope.Folder && state.playbackScope.folderId == folderId) {
+          PlaybackScope.Folder(folderId, cleanName)
+        } else {
+          state.playbackScope
+        }
+        state.copy(
           selectedFolderForAction = null,
-          statusMessage = "Renamed folder to: ${newName.trim()}"
+          playbackScope = updatedScope,
+          statusMessage = "Renamed folder to: $cleanName"
         )
       }
     }
@@ -329,6 +476,9 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
           PlaybackScope.All
         } else {
           state.playbackScope
+        }
+        if (loadedScope is PlaybackScope.Folder && (loadedScope as PlaybackScope.Folder).folderId == folder.id) {
+          loadedScope = newScope
         }
         state.copy(
           selectedFolderForAction = null,
@@ -357,35 +507,49 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
     if (uris.isEmpty()) return
     viewModelScope.launch {
       var firstImported: AudioTrackEntity? = null
-      var count = 0
+      var importedCount = 0
+      var duplicateCount = 0
+      val currentFolderId = _uiState.value.selectedFolderId
+
       for (uri in uris) {
-        val imported = repository.importLocalAudioUri(uri)
-        if (imported != null) {
-          count++
-          if (firstImported == null) firstImported = imported
-          // If a folder tab is currently selected, also associate new track to this folder
-          val currentFolderId = _uiState.value.selectedFolderId
-          if (currentFolderId != null) {
-            repository.toggleTrackInFolder(imported.id, currentFolderId, false)
+        when (val result = repository.importLocalAudioUri(uri)) {
+          is ImportTrackResult.Imported -> {
+            importedCount++
+            if (firstImported == null) firstImported = result.track
+            if (currentFolderId != null) {
+              repository.toggleTrackInFolder(result.track.id, currentFolderId, false)
+            }
           }
+
+          is ImportTrackResult.Duplicate -> {
+            duplicateCount++
+          }
+
+          ImportTrackResult.Failed -> Unit
         }
       }
-      if (firstImported != null) {
-        _uiState.update {
-          it.copy(
-            statusMessage = "Imported $count local audio ${if (count == 1) "track" else "tracks"} into Sanctuary"
-          )
+
+      val status = when {
+        importedCount > 0 && duplicateCount > 0 ->
+          "Imported $importedCount track(s); skipped $duplicateCount duplicate(s)"
+        importedCount > 0 ->
+          "Imported $importedCount local audio ${if (importedCount == 1) "track" else "tracks"} into Sanctuary"
+        duplicateCount > 0 ->
+          "Skipped $duplicateCount duplicate ${if (duplicateCount == 1) "track" else "tracks"} already in library"
+        else ->
+          "Unable to decode selected local audio file"
+      }
+
+      _uiState.update { it.copy(statusMessage = status) }
+
+      if (firstImported != null && _uiState.value.currentTrackId == null) {
+        val targetScope = if (currentFolderId != null) {
+          val f = allFolders.value.find { it.id == currentFolderId }
+          if (f != null) PlaybackScope.Folder(f.id, f.name) else PlaybackScope.All
+        } else {
+          PlaybackScope.All
         }
-        if (_uiState.value.currentTrackId == null) {
-          playTrack(firstImported, scope = if (_uiState.value.selectedFolderId != null) {
-            val f = allFolders.value.find { it.id == _uiState.value.selectedFolderId }
-            if (f != null) PlaybackScope.Folder(f.id, f.name) else PlaybackScope.All
-          } else PlaybackScope.All)
-        }
-      } else {
-        _uiState.update {
-          it.copy(statusMessage = "Unable to decode selected local audio file")
-        }
+        playTrack(firstImported, scope = targetScope)
       }
     }
   }
@@ -403,7 +567,6 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
         baseFrequencyHz = frequencyHz,
         durationSeconds = durationSec,
       )
-      // Associate with current folder if selected
       val currentFolderId = _uiState.value.selectedFolderId
       if (currentFolderId != null) {
         repository.toggleTrackInFolder(created.id, currentFolderId, false)
@@ -414,10 +577,13 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
           statusMessage = "Synthesized 16-bit/44.1kHz WAV: ${created.title}"
         )
       }
-      playTrack(created, scope = if (currentFolderId != null) {
+      val targetScope = if (currentFolderId != null) {
         val f = allFolders.value.find { it.id == currentFolderId }
         if (f != null) PlaybackScope.Folder(f.id, f.name) else PlaybackScope.All
-      } else PlaybackScope.All)
+      } else {
+        PlaybackScope.All
+      }
+      playTrack(created, scope = targetScope)
     }
   }
 
@@ -442,7 +608,7 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
     viewModelScope.launch {
       val wasCurrent = _uiState.value.currentTrackId == track.id
       if (wasCurrent) {
-        stopAndReleasePlayer()
+        stopPlaybackInternal()
       }
       repository.deleteTrack(track)
       _uiState.update {
@@ -456,11 +622,12 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   /**
-   * Starts playback with an explicit playback queue scope (either ALL or specific FOLDER)
+   * Loads the deterministic ordered playlist for [scope] into Media3 ExoPlayer and starts playing [track].
    */
   fun playTrack(track: AudioTrackEntity, scope: PlaybackScope? = null) {
-    stopAndReleasePlayer()
     val resolvedScope = scope ?: _uiState.value.playbackScope
+    playRequestJob?.cancel()
+
     _uiState.update {
       it.copy(
         currentTrackId = track.id,
@@ -472,82 +639,52 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
       )
     }
 
-    runCatching {
-      val player = MediaPlayer()
-      mediaPlayer = player
-      player.setAudioAttributes(
-        AudioAttributes.Builder()
-          .setUsage(AudioAttributes.USAGE_MEDIA)
-          .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-          .build()
-      )
-
-      val uri = Uri.parse(track.uriString)
-      player.setDataSource(getApplication(), uri)
-
-      player.setOnPreparedListener { mp ->
-        val resolvedDuration = mp.duration.toLong().coerceAtLeast(track.durationMs)
-        val gain = _uiState.value.outputGain
-        mp.setVolume(gain, gain)
-        applyPlaybackSpeedInternal(mp, _uiState.value.playbackSpeed)
-        mp.start()
-        _uiState.update {
-          it.copy(
-            isPlaying = true,
-            isBuffering = false,
-            durationMs = if (resolvedDuration > 0) resolvedDuration else track.durationMs,
-            bufferedFraction = 1f,
-          )
-        }
-        startProgressTicker()
+    playRequestJob = viewModelScope.launch {
+      val scopeTracks = resolveTracksForScopeSync(resolvedScope)
+      val queue = if (scopeTracks.any { it.id == track.id }) {
+        scopeTracks
+      } else {
+        listOf(track) + scopeTracks
       }
 
-      player.setOnCompletionListener {
-        handleTrackCompletion()
-      }
+      val startIndex = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+      val player = getOrCreatePlayer()
+      val state = _uiState.value
 
-      player.setOnErrorListener { _, _, _ ->
-        _uiState.update {
-          it.copy(
-            isPlaying = false,
-            isBuffering = false,
-            statusMessage = "Signal interrupted: unable to play local audio source"
-          )
-        }
-        true
-      }
-
-      player.prepareAsync()
-    }.onFailure {
-      _uiState.update {
-        it.copy(
-          isPlaying = false,
-          isBuffering = false,
-          statusMessage = "Could not initialize local audio source"
-        )
+      isUpdatingTimeline = true
+      try {
+        player.repeatMode = state.repeatMode.toMedia3RepeatMode()
+        player.shuffleModeEnabled = state.isShuffleEnabled
+        player.setPlaybackSpeed(state.playbackSpeed)
+        player.volume = state.outputGain
+        player.setMediaItems(queue.map { it.toMediaItem() }, startIndex, 0L)
+        loadedScope = resolvedScope
+        loadedMediaIds = queue.map { it.id }
+        player.prepare()
+        player.play()
+      } finally {
+        isUpdatingTimeline = false
       }
     }
   }
 
   fun togglePlayPause() {
     val activeTrack = currentTrack.value ?: return
-    val player = mediaPlayer
-    if (player == null) {
-      playTrack(activeTrack)
+    val player = exoPlayer
+    if (player == null || player.mediaItemCount == 0) {
+      playTrack(activeTrack, _uiState.value.playbackScope)
       return
     }
-    runCatching {
-      if (player.isPlaying) {
-        player.pause()
-        _uiState.update { it.copy(isPlaying = false) }
-        progressJob?.cancel()
-      } else {
-        player.start()
-        _uiState.update { it.copy(isPlaying = true) }
-        startProgressTicker()
+    if (player.isPlaying) {
+      player.pause()
+    } else {
+      if (player.playbackState == Player.STATE_ENDED) {
+        player.seekTo(0, 0L)
       }
-    }.onFailure {
-      playTrack(activeTrack)
+      if (player.playbackState == Player.STATE_IDLE) {
+        player.prepare()
+      }
+      player.play()
     }
   }
 
@@ -558,110 +695,140 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
       ?: return
     val targetMs = (duration * clamped).toLong()
     _uiState.update { it.copy(currentPositionMs = targetMs) }
-    runCatching {
-      mediaPlayer?.seekTo(targetMs.toInt())
-    }
+    exoPlayer?.seekTo(targetMs)
   }
 
   fun skipNext() {
-    val queue = activePlaybackQueue.value.ifEmpty { allTracks.value }
-    if (queue.isEmpty()) return
-    val current = currentTrack.value ?: queue.first()
-    val nextTrack = if (_uiState.value.isShuffleEnabled && queue.size > 1) {
-      queue.filter { it.id != current.id }.random()
-    } else {
-      val idx = queue.indexOfFirst { it.id == current.id }
-      if (idx in 0 until queue.lastIndex) {
-        queue[idx + 1]
-      } else {
-        queue.first()
-      }
+    val player = exoPlayer
+    if (player == null || player.mediaItemCount == 0) {
+      val queue = activePlaybackQueue.value.ifEmpty { allTracks.value }
+      queue.firstOrNull()?.let { playTrack(it, _uiState.value.playbackScope) }
+      return
     }
-    playTrack(nextTrack, _uiState.value.playbackScope)
+    if (player.hasNextMediaItem()) {
+      player.seekToNextMediaItem()
+    } else if (player.mediaItemCount > 0) {
+      player.seekTo(0, 0L)
+    }
+    if (player.playbackState == Player.STATE_IDLE) {
+      player.prepare()
+    }
+    player.play()
   }
 
   fun skipPrevious() {
-    val queue = activePlaybackQueue.value.ifEmpty { allTracks.value }
-    if (queue.isEmpty()) return
-    if (_uiState.value.currentPositionMs > 3500L) {
-      seekToFraction(0f)
+    val player = exoPlayer
+    if (player == null || player.mediaItemCount == 0) {
+      val queue = activePlaybackQueue.value.ifEmpty { allTracks.value }
+      queue.lastOrNull()?.let { playTrack(it, _uiState.value.playbackScope) }
       return
     }
-    val current = currentTrack.value ?: queue.first()
-    val idx = queue.indexOfFirst { it.id == current.id }
-    val prevTrack = if (idx > 0) {
-      queue[idx - 1]
-    } else {
-      queue.last()
+    if (player.currentPosition > 3500L) {
+      player.seekTo(0L)
+      _uiState.update { it.copy(currentPositionMs = 0L) }
+      return
     }
-    playTrack(prevTrack, _uiState.value.playbackScope)
+    if (player.hasPreviousMediaItem()) {
+      player.seekToPreviousMediaItem()
+    } else if (player.mediaItemCount > 0) {
+      player.seekTo(player.mediaItemCount - 1, 0L)
+    }
+    if (player.playbackState == Player.STATE_IDLE) {
+      player.prepare()
+    }
+    player.play()
   }
 
   fun toggleShuffle() {
-    _uiState.update { it.copy(isShuffleEnabled = !it.isShuffleEnabled) }
+    val nextShuffle = !_uiState.value.isShuffleEnabled
+    _uiState.update { it.copy(isShuffleEnabled = nextShuffle) }
+    exoPlayer?.shuffleModeEnabled = nextShuffle
   }
 
   fun cycleRepeatMode() {
-    _uiState.update { state ->
-      val next = when (state.repeatMode) {
-        RepeatMode.OFF -> RepeatMode.ALL
-        RepeatMode.ALL -> RepeatMode.ONE
-        RepeatMode.ONE -> RepeatMode.OFF
-      }
-      state.copy(repeatMode = next)
+    val nextMode = when (_uiState.value.repeatMode) {
+      RepeatMode.OFF -> RepeatMode.ALL
+      RepeatMode.ALL -> RepeatMode.ONE
+      RepeatMode.ONE -> RepeatMode.OFF
     }
+    _uiState.update { it.copy(repeatMode = nextMode) }
+    exoPlayer?.repeatMode = nextMode.toMedia3RepeatMode()
   }
 
   fun setPlaybackSpeed(speed: Float) {
     val clamped = speed.coerceIn(0.5f, 2.0f)
     _uiState.update { it.copy(playbackSpeed = clamped) }
-    mediaPlayer?.let { mp ->
-      if (mp.isPlaying) {
-        applyPlaybackSpeedInternal(mp, clamped)
-      }
-    }
+    exoPlayer?.setPlaybackSpeed(clamped)
   }
 
   fun setOutputGain(gain: Float) {
     val clamped = gain.coerceIn(0.1f, 1.0f)
     _uiState.update { it.copy(outputGain = clamped) }
-    runCatching {
-      mediaPlayer?.setVolume(clamped, clamped)
+    exoPlayer?.volume = clamped
+  }
+
+  private suspend fun resolveTracksForScopeSync(scope: PlaybackScope): List<AudioTrackEntity> {
+    return when (scope) {
+      is PlaybackScope.All -> repository.getAllTracksSync()
+      is PlaybackScope.Folder -> repository.getTracksForFolderSync(scope.folderId)
     }
   }
 
-  private fun applyPlaybackSpeedInternal(mp: MediaPlayer, speed: Float) {
-    runCatching {
-      val params = PlaybackParams().setSpeed(speed)
-      mp.playbackParams = params
-    }
-  }
+  private fun reconcileActiveTimeline(queue: List<AudioTrackEntity>) {
+    val player = exoPlayer ?: return
+    if (isUpdatingTimeline) return
+    val currentScope = _uiState.value.playbackScope
+    if (loadedScope != currentScope) return
+    if (player.mediaItemCount == 0 && loadedMediaIds.isEmpty()) return
 
-  private fun handleTrackCompletion() {
-    progressJob?.cancel()
-    val queue = activePlaybackQueue.value.ifEmpty { allTracks.value }
-    val state = _uiState.value
-    val active = currentTrack.value
+    val targetIds = queue.map { it.id }
+    if (targetIds == loadedMediaIds) return
 
-    when (state.repeatMode) {
-      RepeatMode.ONE -> {
-        if (active != null) playTrack(active, state.playbackScope)
+    isUpdatingTimeline = true
+    try {
+      if (queue.isEmpty()) {
+        player.stop()
+        player.clearMediaItems()
+        loadedMediaIds = emptyList()
+        _uiState.update {
+          it.copy(
+            isPlaying = false,
+            isBuffering = false,
+            currentTrackId = null,
+            currentPositionMs = 0L,
+            durationMs = 0L,
+          )
+        }
+        return
       }
-      RepeatMode.ALL -> {
-        skipNext()
-      }
-      RepeatMode.OFF -> {
-        if (queue.size > 1 && active != null) {
-          val idx = queue.indexOfFirst { it.id == active.id }
-          if (idx in 0 until queue.lastIndex) {
-            playTrack(queue[idx + 1], state.playbackScope)
-          } else {
-            _uiState.update { it.copy(isPlaying = false, currentPositionMs = 0L) }
-          }
-        } else {
-          _uiState.update { it.copy(isPlaying = false, currentPositionMs = 0L) }
+
+      val targetIdStrings = queue.map { it.id.toString() }.toSet()
+      for (i in player.mediaItemCount - 1 downTo 0) {
+        val existingId = player.getMediaItemAt(i).mediaId
+        if (!targetIdStrings.contains(existingId)) {
+          player.removeMediaItem(i)
         }
       }
+
+      queue.forEachIndexed { targetIndex, track ->
+        val mediaId = track.id.toString()
+        var currentIndex = -1
+        for (j in 0 until player.mediaItemCount) {
+          if (player.getMediaItemAt(j).mediaId == mediaId) {
+            currentIndex = j
+            break
+          }
+        }
+        if (currentIndex == -1) {
+          player.addMediaItem(targetIndex.coerceAtMost(player.mediaItemCount), track.toMediaItem())
+        } else if (currentIndex != targetIndex) {
+          player.moveMediaItem(currentIndex, targetIndex.coerceAtMost(player.mediaItemCount - 1))
+        }
+      }
+
+      loadedMediaIds = targetIds
+    } finally {
+      isUpdatingTimeline = false
     }
   }
 
@@ -669,40 +836,61 @@ class AuraPlayerViewModel(application: Application) : AndroidViewModel(applicati
     progressJob?.cancel()
     progressJob = viewModelScope.launch {
       while (isActive) {
-        val mp = mediaPlayer
-        if (mp != null) {
-          runCatching {
-            if (mp.isPlaying) {
-              val pos = mp.currentPosition.toLong().coerceAtLeast(0L)
-              val dur = mp.duration.toLong()
-              _uiState.update { state ->
-                state.copy(
-                  currentPositionMs = pos,
-                  durationMs = if (dur > 0) dur else state.durationMs
-                )
-              }
-            }
+        val player = exoPlayer
+        if (player != null && player.isPlaying) {
+          val pos = player.currentPosition.coerceAtLeast(0L)
+          val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+          _uiState.update { state ->
+            state.copy(
+              currentPositionMs = pos,
+              durationMs = dur ?: state.durationMs
+            )
           }
         }
-        delay(50L)
+        delay(120L)
       }
     }
   }
 
-  private fun stopAndReleasePlayer() {
+  private fun stopPlaybackInternal() {
+    playRequestJob?.cancel()
     progressJob?.cancel()
-    runCatching {
-      mediaPlayer?.stop()
+    exoPlayer?.let { player ->
+      player.stop()
+      player.clearMediaItems()
     }
-    runCatching {
-      mediaPlayer?.release()
+    loadedMediaIds = emptyList()
+    _uiState.update {
+      it.copy(
+        isPlaying = false,
+        isBuffering = false,
+        currentPositionMs = 0L,
+      )
     }
-    mediaPlayer = null
-    _uiState.update { it.copy(isPlaying = false, isBuffering = false) }
   }
 
   override fun onCleared() {
     super.onCleared()
-    stopAndReleasePlayer()
+    playRequestJob?.cancel()
+    progressJob?.cancel()
+    exoPlayer?.let { player ->
+      player.removeListener(playerListener)
+      player.release()
+    }
+    exoPlayer = null
+  }
+
+  private fun AudioTrackEntity.toMediaItem(): MediaItem {
+    val metadata = MediaMetadata.Builder()
+      .setTitle(title)
+      .setArtist(artist)
+      .setAlbumTitle(album)
+      .build()
+    return MediaItem.Builder()
+      .setUri(Uri.parse(uriString))
+      .setMediaId(id.toString())
+      .setMediaMetadata(metadata)
+      .setTag(this)
+      .build()
   }
 }
